@@ -1,99 +1,191 @@
-// Hourly Solana momentum bot for the bars-replay/v1 hello/batch/orders protocol.
-// Strategy, chosen on the dev window and checked on sliding 72-bar windows:
-// every 12 bars, rank the universe by trailing 12-bar return and hold the top
-// four symbols whose return clears +1% (100 bps); everything else sits in cash.
-// A symbol that falls out of the target is sold whole; buys wait one batch after
-// sells so the proceeds are cash again. Each buy is split into two tranches.
-// Deterministic: integer (bigint) comparisons only, no clock, no randomness.
-import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
+// Hourly cross-sectional momentum, written from the strategy spec.
+//
+// Idea in one paragraph: once every twelve tradable bars, rank the whole
+// universe by how far its close has travelled over the trailing twelve
+// bars. Keep at most four names, and only those that gained more than one
+// percent over that stretch; everything else sits in cash. Each kept name
+// aims at roughly a quarter of equity. Entries are staged in two halves
+// one bar apart, which also lets sale proceeds from names being dropped
+// land before the second half of a rotation has to be paid for. All
+// arithmetic on money and prices stays in bigint, and every order carries
+// the same 200 bps slippage guard, so two runs over the same bars produce
+// byte-identical replies.
 
-const LOOKBACK = 12; // bars of trailing return
-const REBALANCE_EVERY = 12; // bars between decisions
-const TOP_N = 4; // most symbols held
-const MIN_RETURN_BPS = 100n; // a symbol must be up at least 1% over the lookback
-const TRANCHES = 2; // orders per buy
-const MAX_SLIPPAGE_BPS = 200; // refuse a fill that gaps more than 2% from the decision close
+import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
-// Latest close of each symbol as of every batch seq (null before its first bar).
-const closes = new Map<string, (bigint | null)[]>();
-let nextDecision = LOOKBACK;
-let pendingBuys: string[] | null = null;
+const LOOKBACK = 12; // bars in the momentum window, also the rebalance spacing
+const KEEP_AT_MOST = 4; // names held after a rebalance
+const MIN_GAIN_BPS = 100n; // a name must be up strictly more than +1% to qualify
+const TARGET_BPS = 2400n; // per-name aim: 24% of equity, under the 25% weight cap
+const GUARD_BPS = 200; // max_slippage_bps stamped on every order
+const FULL_BPS = 10000n;
 
-function slots(state: BarsState): number {
-  return Math.min(TOP_N, state.hello.caps.max_open_positions);
-}
+// Close of every symbol at every seq we have seen, so the lookback can ask
+// for the exact bar twelve steps back instead of "twelve bars ago in
+// whatever order they happened to arrive".
+const closeAt = new Map<string, Map<number, bigint>>();
 
-// Symbols clearing the return bar, best trailing return first (exact fractions).
-function target(state: BarsState, seq: number): string[] {
-  const ranked: { symbol: string; now: bigint; then: bigint }[] = [];
-  for (const { symbol } of state.hello.symbols) {
-    const hist = closes.get(symbol);
-    if (!hist) continue;
-    const now = hist[seq];
-    const then = hist[seq - LOOKBACK];
-    if (now == null || then == null || then === 0n) continue;
-    // now/then - 1 > MIN_RETURN_BPS/10000  <=>  now*10000 > then*(10000+MIN)
-    if (now * BPS <= then * (BPS + MIN_RETURN_BPS)) continue;
-    ranked.push({ symbol, now, then });
+// Second half of an entry, scheduled for the bar after a rebalance. The
+// per-name target is frozen at rebalance time; the amount actually bought
+// is recomputed when the tranche comes due, from whatever position and
+// cash exist then (first tranche filled, exits settled, prices moved).
+let staged: { dueSeq: number; names: string[]; targetEach: bigint } | null = null;
+
+function rememberCloses(state: BarsState, batch: Batch): void {
+  // Record exactly the bars this batch carried. A symbol missing from the
+  // batch simply has no close at this seq, and the lookback treats that
+  // as "cannot rank it this time" rather than reusing a stale close.
+  for (const bar of batch.bars) {
+    let bySeq = closeAt.get(bar.symbol);
+    if (bySeq === undefined) {
+      bySeq = new Map();
+      closeAt.set(bar.symbol, bySeq);
+    }
+    bySeq.set(state.seq, BigInt(bar.c));
   }
-  ranked.sort((a, b) => {
-    const l = a.now * b.then;
-    const r = b.now * a.then;
-    if (l !== r) return l > r ? -1 : 1;
-    // Exact tie: break by symbol name so the order never depends on input order.
-    return a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0;
-  });
-  return ranked.slice(0, slots(state)).map((x) => x.symbol);
 }
 
-function buys(state: BarsState, symbols: readonly string[]): BuyInput[] {
-  const { caps, fees } = state.hello;
-  const room = slots(state) - state.positions.size;
-  const coming = symbols
-    .filter((s) => !state.positions.has(s) && state.close(s) !== null)
-    .slice(0, Math.max(room, 0));
-  if (coming.length === 0 || state.cash === 0n) return [];
-  const even = state.cash / BigInt(coming.length);
-  const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-  const slice = even < byWeight ? even : byWeight;
-  const minNotional = BigInt(fees.min_notional_quote_units);
-  if (slice < minNotional) return [];
-  const orders: BuyInput[] = [];
-  for (const symbol of coming) {
-    // Split into tranches, each still above the minimum notional where possible.
-    const parts = slice / BigInt(TRANCHES) >= minNotional ? TRANCHES : 1;
-    const each = slice / BigInt(parts);
-    for (let i = 0; i < parts; i++) {
-      orders.push({ side: 'buy', symbol, notional_quote_units: each, max_slippage_bps: MAX_SLIPPAGE_BPS });
+// Trailing twelve-bar gain in whole basis points, or null when either end
+// of the window is missing. Bigint division truncates toward zero, which
+// is fine for ranking and for the strict > +100 bps test.
+function gainBps(symbol: string, seq: number): bigint | null {
+  const bySeq = closeAt.get(symbol);
+  const now = bySeq?.get(seq);
+  const then = bySeq?.get(seq - LOOKBACK);
+  if (now === undefined || then === undefined || then <= 0n) return null;
+  return (now * FULL_BPS) / then - FULL_BPS;
+}
+
+// The qualifying names for this rebalance, strongest first. Equal gains
+// fall back to alphabetical order so the choice never depends on map
+// iteration order.
+function pickWinners(state: BarsState): string[] {
+  const scored: { symbol: string; gain: bigint }[] = [];
+  for (const symbol of state.symbols.keys()) {
+    const gain = gainBps(symbol, state.seq);
+    if (gain !== null && gain > MIN_GAIN_BPS) scored.push({ symbol, gain });
+  }
+  scored.sort((a, b) =>
+    a.gain === b.gain ? (a.symbol < b.symbol ? -1 : 1) : a.gain > b.gain ? -1 : 1,
+  );
+  return scored.slice(0, KEEP_AT_MOST).map((s) => s.symbol);
+}
+
+function heldValue(state: BarsState, symbol: string): bigint {
+  const pos = state.positions.get(symbol);
+  return pos === undefined ? 0n : state.value(symbol, pos.qty);
+}
+
+// Turn a list of wanted buys into orders that fit inside the cash on hand.
+// When the wish list costs more than the cash (a rotation whose exits have
+// not settled yet), every buy shrinks by the same proportion instead of
+// the first names eating the whole balance. Buys that end up below the
+// venue minimum notional are dropped; a staged tranche can still pick
+// the name up on the next bar.
+function fitBuysToCash(
+  state: BarsState,
+  wants: { symbol: string; amount: bigint }[],
+): OrderInput[] {
+  const floor = BigInt(state.hello.fees.min_notional_quote_units);
+  const usable = wants.filter((w) => w.amount >= floor);
+  const total = usable.reduce((sum, w) => sum + w.amount, 0n);
+  if (total === 0n) return [];
+  const orders: OrderInput[] = [];
+  for (const want of usable) {
+    let amount = want.amount;
+    if (total > state.cash) amount = (want.amount * state.cash) / total;
+    const room = state.weightRoom(want.symbol);
+    if (amount > room) amount = room;
+    if (amount < floor) continue;
+    orders.push({
+      side: 'buy',
+      symbol: want.symbol,
+      notional_quote_units: amount,
+      max_slippage_bps: GUARD_BPS,
+    });
+  }
+  return orders;
+}
+
+// Exits and trims for a rebalance: drop held names that did not make the
+// cut, and shave kept names that have drifted more than a tenth above
+// their target back down toward it. Small drifts are left alone so fees
+// do not eat the edge.
+function exitOrders(state: BarsState, keep: Set<string>, targetEach: bigint): OrderInput[] {
+  const orders: OrderInput[] = [];
+  for (const [symbol, pos] of state.positions) {
+    if (pos.qty <= 0n) continue;
+    if (!keep.has(symbol)) {
+      orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: GUARD_BPS });
+      continue;
+    }
+    const value = heldValue(state, symbol);
+    if (value > (targetEach * 11n) / 10n && value > 0n) {
+      const excessQty = (pos.qty * (value - targetEach)) / value;
+      if (excessQty > 0n) {
+        orders.push({ side: 'sell', symbol, qty: excessQty, max_slippage_bps: GUARD_BPS });
+      }
     }
   }
-  return orders.slice(0, caps.max_orders_per_bar);
+  return orders;
+}
+
+// How much more of a kept name we would buy to reach the target, ignoring
+// trivial top-ups (under a twentieth of the target) on names already held.
+function shortfall(state: BarsState, symbol: string, targetEach: bigint): bigint {
+  const value = heldValue(state, symbol);
+  const need = targetEach - value;
+  if (need <= 0n) return 0n;
+  if (value > 0n && need < targetEach / 20n) return 0n;
+  return need;
 }
 
 await runBars({
-  onHello(state) {
-    nextDecision = Math.max(LOOKBACK, state.warmupBars);
-  },
   onBatch(state, batch) {
-    for (const { symbol } of state.hello.symbols) {
-      const hist = closes.get(symbol) ?? [];
-      hist.push(state.close(symbol));
-      closes.set(symbol, hist);
-    }
+    rememberCloses(state, batch);
     if (state.warmingUp) return [];
-    if (pendingBuys !== null) {
-      const orders = buys(state, pendingBuys);
-      pendingBuys = null;
-      return orders;
+
+    // A staged second tranche comes due exactly one bar after its
+    // rebalance. Recompute each name's shortfall against the frozen
+    // target, spend what cash allows, and forget the plan either way:
+    // chasing an entry for several bars would quietly change the
+    // strategy into something else.
+    if (staged !== null && state.seq >= staged.dueSeq) {
+      const plan = staged;
+      staged = null;
+      const wants = plan.names.map((symbol) => ({
+        symbol,
+        amount: shortfall(state, symbol, plan.targetEach),
+      }));
+      return fitBuysToCash(state, wants);
     }
-    if (batch.seq < nextDecision) return [];
-    nextDecision = batch.seq + REBALANCE_EVERY;
-    const want = target(state, batch.seq);
-    const sells: OrderInput[] = [...state.positions]
-      .filter(([symbol]) => !want.includes(symbol))
-      .map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }));
-    if (sells.length === 0) return buys(state, want);
-    pendingBuys = want;
-    return sells;
+
+    // Rebalance only on every twelfth tradable bar; hold (or sit in
+    // cash) in between. Counting from the first tradable bar means a
+    // warm-up, when present, supplies the lookback history and the
+    // first scored bar can already trade.
+    const tradableIndex = state.seq - state.warmupBars;
+    if (tradableIndex % LOOKBACK !== 0) return [];
+
+    const winners = pickWinners(state);
+    const keep = new Set(winners);
+    const targetEach = (state.equity * TARGET_BPS) / FULL_BPS;
+
+    const orders = exitOrders(state, keep, targetEach);
+
+    // First tranche: half of each shortfall, squeezed into current cash.
+    // The other half is staged for the next bar, when exit proceeds have
+    // settled and the true remaining shortfall is known.
+    const firstWants = winners.map((symbol) => ({
+      symbol,
+      amount: shortfall(state, symbol, targetEach) / 2n,
+    }));
+    orders.push(...fitBuysToCash(state, firstWants));
+
+    if (winners.some((symbol) => shortfall(state, symbol, targetEach) > 0n)) {
+      staged = { dueSeq: state.seq + 1, names: winners, targetEach };
+    }
+
+    return orders;
   },
 });
